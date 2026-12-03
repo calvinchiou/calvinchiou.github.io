@@ -1,0 +1,1307 @@
+---
+title: "R Lab: Cleaning Form 13F Data from the SEC Bulk Downloads"
+subtitle: "Institutional Investors"
+author: "Calvin J. Chiou"
+institution: "National Chengchi University"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    highlight-style: github
+    self-contained: true
+execute:
+  warning: false
+  message: false
+  cache: true
+bibliography: references_13f.bib
+---
+
+## Overview
+
+Most empirical work on institutional ownership starts from a holdings table that somebody else cleaned. In this lab we build that table ourselves from the SEC's [Form 13F data sets](https://www.sec.gov/data-research/sec-markets-data/form-13f-data-sets) [@sec13fdata]. The SEC extracts them from the filers' XML submissions and warns that "we cannot guarantee the accuracy of the data sets." Cleaning is therefore not a formality. Every choice below changes some number in a regression.
+
+We work with the **2013 Q2** file, the first one in the series. It is small enough to inspect filing by filing and unusually rich in problems. The lab has four parts.
+
+1.  **Read** the seven raw tables without silently corrupting them.
+2.  **Resolve** amendments, so that each manager has one portfolio per report quarter.
+3.  **Validate** filing totals, security identifiers, and values.
+4.  **Aggregate and visualize**: manager and parent level holdings, with interactive `highcharter` charts.
+
+By the end you should be able to:
+
+- say what a 13F filing does and does not report;
+- explain the difference between the *filing date* and the *report date*, and why a bulk file is organized by the first while research needs the second;
+- apply the two kinds of amendment (restatement and new holdings) and name the cases in which a mechanical rule fails;
+- detect doubled tables, unit errors, share-count errors, and broken CUSIPs;
+- link a manager that files a notice to the parent that reports its holdings;
+- defend each filter you apply in a referee report.
+
+------------------------------------------------------------------------
+
+## 1. What Form 13F Is
+
+The main rules, from the SEC staff's frequently asked questions [@secfaq13f]:
+
+| Item | Rule | Consequence for research |
+|----|----|----|
+| Who files | Institutional investment managers with at least \$100 million in "13(f) securities" | Small institutions are absent |
+| Deadline | Within 45 days after the calendar quarter ends | Holdings become public with a lag |
+| Securities | Only those on the SEC's Official List of 13(f) securities | The table is not the whole portfolio |
+| Small positions | May be omitted only if **both** fewer than 10,000 shares **and** less than \$200,000 | The left tail of each portfolio is censored |
+| Short positions | Not reported, and not netted against long positions | A long position can be fully hedged |
+| Value unit | Nearest dollar for filings since 2023; thousands of dollars before | The unit depends on the **filing** date |
+| Report types | Holdings report, notice (holdings reported by another manager), combination | A manager can file and report nothing |
+| Amendments | A restatement (full re-submission) or the addition of new holdings entries | The two must be applied differently |
+
+: Form 13F in one table
+
+Two further features matter. A manager may request **confidential treatment** for some positions and disclose them later through an amendment; @agarwal2013 study these hidden holdings of hedge funds and show that they are informative about skill. And the reporting unit is the **filing manager**, not the fund and not necessarily the parent company.
+
+::: callout-important
+## Errors are in the source, not only in your code
+
+Using a hand-collected sample of filings by large bank holding companies, @andersonbrockman2018 report that listed holdings do not always match the Official List, that reported market values can be wrong, and that amended reports can be **less** accurate than the originals. Treat every filing as a claim to be checked.
+:::
+
+------------------------------------------------------------------------
+
+## 2. Setup and Download
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(highcharter)   # interactive charts
+library(DT)            # searchable tables
+library(knitr)         # kable()
+
+# Either the zip as downloaded from the SEC, or a folder with the unzipped .tsv files
+path_13f <- "raw/2013q2_form13f.zip"
+if (!file.exists(path_13f)) path_13f <- "raw/2013q2_form13f"
+stopifnot("Put the SEC zip (or the unzipped folder) under raw/" = file.exists(path_13f))
+
+save_parquet <- requireNamespace("arrow", quietly = TRUE)
+
+fmt_n <- function(x) format(x, big.mark = ",", trim = TRUE)
+```
+
+Download the zip files from the SEC page and keep them under `raw/` **without renaming them**. The naming scheme changes over time: files through 2023 are labelled by calendar quarter (`2013q2_form13f.zip`), while files from 2024 on are labelled by a date range (for example `01jun2025-31aug2025_form13f.zip`). Code that parses a quarter out of the file name will break.
+
+There is no need to unzip. `unz()` reads a member of the archive directly.
+
+### 2.1 Seven tables, one key
+
+| Table | One row per | Main content |
+|----|----|----|
+| `SUBMISSION` | filing | filing date, submission type, CIK, period of report |
+| `COVERPAGE` | filing | manager name and address, amendment flags, report type, 13F file number |
+| `SUMMARYPAGE` | filing with a summary page | declared number of entries and total value |
+| `SIGNATURE` | filing | who signed |
+| `OTHERMANAGER` | filing × manager | other managers **reporting for** this manager (cover page) |
+| `OTHERMANAGER2` | filing × manager | other managers **included in** this report (summary page), numbered |
+| `INFOTABLE` | filing × entry | the holdings |
+
+: The 13F data set tables. All are linked by `ACCESSION_NUMBER`
+
+```{r}
+#| label: reader
+
+read_13f <- function(table, path, ...) {
+  if (dir.exists(path)) {
+    con <- file.path(path, paste0(table, ".tsv"))
+  } else {
+    member <- unzip(path, list = TRUE)$Name |>
+      str_subset(paste0("(^|/)", table, "\\.tsv$"))
+    stopifnot(length(member) == 1)
+    con <- unz(path, member)
+  }
+  read_tsv(con,
+           col_types = cols(.default = "c"),   # everything as text
+           quote     = "",                     # a quote mark is just a character
+           progress  = FALSE, ...)
+}
+
+tables <- c("SUBMISSION", "COVERPAGE", "SUMMARYPAGE", "SIGNATURE",
+            "OTHERMANAGER", "OTHERMANAGER2", "INFOTABLE")
+raw <- set_names(tables) |> map(\(t) read_13f(t, path_13f))
+```
+
+```{r}
+#| label: tbl-dims
+#| tbl-cap: "Size of the 2013 Q2 data set"
+
+imap(raw, \(d, nm) tibble(Table = nm, Rows = fmt_n(nrow(d)), Columns = ncol(d),
+                          Filings = fmt_n(n_distinct(d$ACCESSION_NUMBER)))) |>
+  list_rbind() |>
+  kable(align = "lrrr")
+```
+
+------------------------------------------------------------------------
+
+## 3. Reading Without Corrupting
+
+### 3.1 CUSIPs are text
+
+A CUSIP has nine characters. The first six identify the issuer, the next two the issue, and the last is a check digit. Software that guesses column types can destroy it in two ways.
+
+```{r}
+#| label: cusip-traps
+
+# Trap 1: an all-digit CUSIP read as a number loses its leading zeros
+as.numeric("037833100")
+
+# Trap 2: digits-E-digits is read as scientific notation
+as.numeric("06738E204")
+
+cusips <- raw$INFOTABLE$CUSIP
+tibble(
+  Pattern = c("Starts with a zero", "All digits", "Looks like scientific notation",
+              "Contains lower-case letters", "Shorter than 9 characters"),
+  Lines = c(sum(str_starts(cusips, "0")),
+            sum(str_detect(cusips, "^[0-9]+$")),
+            sum(str_detect(cusips, "^[0-9]+[Ee][0-9]+$")),
+            sum(cusips != str_to_upper(cusips)),
+            sum(nchar(cusips) < 9))
+) |>
+  mutate(Share = scales::percent(Lines / length(cusips), accuracy = 0.1), Lines = fmt_n(Lines)) |>
+  kable(align = "lrr")
+```
+
+A type guesser looks at a *subset* of rows. Whether your CUSIP column survives can depend on which filings happen to come first. Do not leave it to chance: read every column as text and convert only what you intend to convert.
+
+### 3.2 Let the guesser loose once
+
+```{r}
+#| label: guess-demo
+
+cover_con <- if (dir.exists(path_13f)) {
+  file.path(path_13f, "COVERPAGE.tsv")
+} else {
+  unz(path_13f, str_subset(unzip(path_13f, list = TRUE)$Name, "(^|/)COVERPAGE\\.tsv$"))
+}
+guessed <- read_tsv(cover_con, show_col_types = FALSE, progress = FALSE)
+
+map_chr(guessed, \(x) class(x)[1])[c("AMENDMENTNO", "CRDNUMBER", "SECFILENUMBER")]
+```
+
+Identifiers that happen to be empty in this file are guessed as logical. Stack this table on a later quarter in which they are filled and you get either an error or missing values.
+
+------------------------------------------------------------------------
+
+## 4. The Filing-Level Table
+
+We join the three one-row-per-filing tables and give the columns usable names and types. The value multiplier depends on the **filing date**.
+
+```{r}
+#| label: build-filings
+
+value_multiplier <- function(fdate) if_else(fdate < ymd("2023-01-03"), 1000, 1)
+
+build_filings <- function(raw) {
+  raw$SUBMISSION |>
+    left_join(raw$COVERPAGE,   by = "ACCESSION_NUMBER", relationship = "one-to-one") |>
+    left_join(raw$SUMMARYPAGE, by = "ACCESSION_NUMBER", relationship = "one-to-one") |>
+    transmute(
+      accession_number    = ACCESSION_NUMBER,
+      CIK                 = CIK,
+      fdate               = dmy(FILING_DATE),
+      rdate               = dmy(PERIODOFREPORT),
+      submission_type     = SUBMISSIONTYPE,
+      report_type         = REPORTTYPE,
+      amendment_number    = as.integer(AMENDMENTNO),
+      amendment_type      = AMENDMENTTYPE,
+      conf_denied_expired = CONFDENIEDEXPIRED,
+      mgr_name            = FILINGMANAGER_NAME,
+      form13f_file_number = FORM13FFILENUMBER,
+      additional_info     = ADDITIONALINFORMATION,
+      table_entry_total   = as.numeric(TABLEENTRYTOTAL),
+      table_value_total   = as.numeric(TABLEVALUETOTAL) * value_multiplier(fdate),
+      confidential_omitted = ISCONFIDENTIALOMITTED
+    )
+}
+
+filings <- build_filings(raw)
+stopifnot(!anyNA(filings$fdate), !anyNA(filings$rdate), !anyDuplicated(filings$accession_number))
+```
+
+```{r}
+#| label: tbl-types
+#| tbl-cap: "Submission types and report types"
+
+filings |>
+  count(submission_type, report_type, amendment_type) |>
+  mutate(amendment_type = replace_na(amendment_type, "")) |>
+  kable(col.names = c("Submission type", "Report type", "Amendment type", "Filings"))
+```
+
+### 4.1 Filing date is not report date
+
+The SEC cuts the data sets by when a document was **filed**. A single zip therefore mixes many report quarters, and a single report quarter is spread over many zips.
+
+```{r}
+#| label: lag-data
+
+filings <- filings |> mutate(lag_days = as.integer(fdate - rdate))
+
+by_rdate <- filings |>
+  count(rdate, submission_type) |>
+  complete(rdate, submission_type, fill = list(n = 0)) |>
+  arrange(rdate)
+
+lag_bins <- filings |>
+  filter(str_detect(submission_type, "13F-HR")) |>
+  mutate(bin = cut(lag_days, c(0, 45, 60, 92, 183, 365, 730, Inf),
+                   labels = c("0-45", "46-60", "61-92", "93-183", "184-365",
+                              "366-730", "over 730"))) |>
+  count(bin, .drop = FALSE)
+
+range(filings$fdate)
+```
+
+```{r}
+#| label: fig-rdate
+#| fig-cap: "Filings in the 2013 Q2 data set by report date (hover for counts, click the legend to hide a type)"
+
+hchart(by_rdate |> mutate(period = format(rdate, "%Y-%m-%d")), "column",
+       hcaes(x = period, y = n, group = submission_type)) |>
+  hc_plotOptions(column = list(stacking = "normal")) |>
+  hc_title(text = "One filing-date file, many report quarters") |>
+  hc_xAxis(title = list(text = "Report date")) |>
+  hc_yAxis(title = list(text = "Filings")) |>
+  hc_tooltip(shared = TRUE)
+```
+
+```{r}
+#| label: fig-lag
+#| fig-cap: "Reporting lag of holdings reports (13F-HR and 13F-HR/A)"
+
+hchart(lag_bins, "column", hcaes(x = bin, y = n), name = "Filings") |>
+  hc_title(text = "Days between report date and filing date") |>
+  hc_xAxis(title = list(text = "Days")) |>
+  hc_yAxis(title = list(text = "Filings"))
+```
+
+::: callout-warning
+## This sample is not representative
+
+The first filing in the file is dated 20 May 2013. Reports for 31 March 2013 were due before that, so the on-time originals for that quarter are **not** here, and everything older is a late filing or an amendment. Never build a cross-section for report dates before 30 June 2013 from these data sets. Treat the 2013 Q2 file as a laboratory for cleaning, not as a sample of institutions.
+:::
+
+::: callout-note
+## Which date should a regression use?
+
+Use the **report date** to measure what institutions held. Use the **filing date** to measure what the market could know. A study of the reaction to disclosed holdings that conditions on report date has look-ahead bias, and it is worst for positions released after confidential treatment.
+:::
+
+------------------------------------------------------------------------
+
+## 5. The Holdings Table
+
+```{r}
+#| label: build-holdings
+
+build_holdings <- function(raw, filings) {
+  raw$INFOTABLE |>
+    transmute(
+      accession_number   = ACCESSION_NUMBER,
+      line_id            = INFOTABLE_SK,
+      cname              = NAMEOFISSUER,
+      title_class        = TITLEOFCLASS,
+      cusip_raw          = CUSIP,
+      CUSIP              = str_to_upper(CUSIP),
+      figi               = FIGI,
+      value_raw          = as.numeric(VALUE),
+      amount             = as.numeric(SSHPRNAMT),
+      amount_type        = SSHPRNAMTTYPE,
+      putcall            = PUTCALL,
+      discretion         = INVESTMENTDISCRETION,
+      other_manager      = OTHERMANAGER,
+      voting_auth_sole   = as.numeric(VOTING_AUTH_SOLE),
+      voting_auth_shared = as.numeric(VOTING_AUTH_SHARED),
+      voting_auth_none   = as.numeric(VOTING_AUTH_NONE)
+    ) |>
+    left_join(filings |> select(accession_number, CIK, fdate, rdate, mgr_name),
+              by = "accession_number", relationship = "many-to-one") |>
+    mutate(value_usd = value_raw * value_multiplier(fdate))
+}
+
+holdings <- build_holdings(raw, filings)
+stopifnot(!anyNA(holdings$fdate), !anyNA(holdings$value_usd), !anyNA(holdings$amount))
+```
+
+An entry is not necessarily a stock position. `amount` counts **shares** when `amount_type` is `SH` and **principal amount** when it is `PRN`; `putcall` marks options.
+
+```{r}
+#| label: tbl-instrument
+#| tbl-cap: "Entries by instrument"
+
+holdings |>
+  summarise(entries = n(), value_bn = sum(value_usd) / 1e9, .by = c(amount_type, putcall)) |>
+  arrange(desc(entries)) |>
+  mutate(putcall = replace_na(putcall, ""), entries = fmt_n(entries),
+         value_bn = round(value_bn, 1)) |>
+  kable(col.names = c("Amount type", "Put/Call", "Entries", "Value ($bn, as filed)"), align = "llrr")
+```
+
+The totals above include superseded filings and unit errors. Do not quote them.
+
+------------------------------------------------------------------------
+
+## 6. Amendments
+
+Here is every manager and report date with more than one holdings filing.
+
+```{r}
+#| label: tbl-multi
+#| tbl-cap: "Manager-quarters with several holdings reports"
+
+entry_n <- holdings |> summarise(entries = n(), value_mn = sum(value_usd) / 1e6, .by = accession_number)
+
+hr <- filings |>
+  filter(str_detect(submission_type, "13F-HR")) |>
+  arrange(CIK, rdate, fdate, coalesce(amendment_number, 0L), accession_number)
+
+hr |>
+  filter(n() > 1, .by = c(CIK, rdate)) |>
+  left_join(entry_n, by = "accession_number") |>
+  transmute(mgr_name, rdate, fdate, accession_number,
+            amendment = replace_na(paste(amendment_number, amendment_type), ""),
+            amendment = if_else(submission_type == "13F-HR", "original", amendment),
+            entries, value_mn = round(value_mn, 1)) |>
+  kable(col.names = c("Manager", "Report date", "Filed", "Accession", "Amendment",
+                      "Entries", "Value ($mn)"))
+```
+
+Read the table before writing any code.
+
+- **Oppenheimer** files a *new holdings* amendment and a *restatement* on the same day with the same number of entries and the same total. The "new" holdings are not new. Adding them would double the portfolio.
+- **Delphi** files an original and two restatements with identical size. Keep one.
+- **VTL Associates** restates three days after the original with values about one tenth as large. The original was wrong.
+- **Fundsmith** restates with the same values. Compare the share columns (§9.3).
+- **Alyeska** files two small new holdings amendments and then a restatement that contains neither of them.
+
+### 6.1 The rule
+
+Within each manager (`CIK`) and report date, ordered by filing date and amendment number:
+
+1.  an original or a **restatement** starts a new version of the portfolio;
+2.  a **new holdings** amendment adds to the current version;
+3.  a "new holdings" amendment that repeats at least 90% of the lines of an earlier base filing is really a restatement;
+4.  keep the last version.
+
+The 90% threshold in step 3 is a judgment call. Report it, and check how many filings sit near it.
+
+```{r}
+#| label: resolve-function
+
+row_key <- c("CUSIP", "amount", "amount_type", "putcall", "discretion", "other_manager")
+
+# share of the distinct lines of filing `base` that also appear in filing `new`
+line_overlap <- function(new, base, lines) {
+  b <- lines |> filter(accession_number == base) |> select(all_of(row_key))
+  a <- lines |> filter(accession_number == new)  |> select(all_of(row_key))
+  nrow(semi_join(b, a, by = row_key)) / nrow(b)
+}
+
+resolve_amendments <- function(filings, holdings, force_new = character(), threshold = 0.9) {
+  hr <- filings |>
+    filter(str_detect(submission_type, "13F-HR")) |>
+    mutate(type_used = if_else(accession_number %in% force_new, "NEW HOLDINGS", amendment_type),
+           is_nh     = type_used %in% "NEW HOLDINGS") |>
+    arrange(CIK, rdate, fdate, coalesce(amendment_number, 0L), accession_number) |>
+    mutate(base_acc = if_else(is_nh, NA_character_, accession_number)) |>
+    group_by(CIK, rdate) |>
+    fill(base_acc, .direction = "down") |>
+    ungroup()
+
+  candidates <- hr |> filter(is_nh, !is.na(base_acc))
+  refiled <- character()
+  if (nrow(candidates) > 0) {
+    lines <- holdings |>
+      filter(accession_number %in% c(candidates$accession_number, candidates$base_acc)) |>
+      distinct(accession_number, across(all_of(row_key)))
+    share <- map2_dbl(candidates$accession_number, candidates$base_acc, line_overlap, lines = lines)
+    refiled <- candidates$accession_number[share >= threshold]
+  }
+
+  hr |>
+    mutate(is_base = !is_nh | accession_number %in% refiled,
+           version = cumsum(is_base), .by = c(CIK, rdate)) |>
+    mutate(keep = version == max(version), .by = c(CIK, rdate)) |>
+    mutate(nh_refiling = accession_number %in% refiled) |>
+    select(accession_number, type_used, nh_refiling, version, keep)
+}
+
+first_pass <- resolve_amendments(filings, holdings)
+count(first_pass, keep)
+sum(first_pass$nh_refiling)   # how often does step 3 fire?
+```
+
+Step 3 does not fire in this file, because no "new holdings" amendment is filed *after* a base filing that it repeats. Oppenheimer shows why the step is still needed. This is the share of the restatement's lines that its "new holdings" amendment repeats:
+
+```{r}
+#| label: oppenheimer
+
+opp <- c(nh = "0000728889-13-000870", restatement = "0000728889-13-000871")
+
+opp_lines <- holdings |>
+  filter(accession_number %in% opp) |>
+  distinct(accession_number, across(all_of(row_key)))
+
+line_overlap(opp[["nh"]], opp[["restatement"]], opp_lines)
+```
+
+Had the two been filed in the opposite order, a rule that trusts the amendment flag would have doubled the portfolio.
+
+### 6.2 Audit what you dropped
+
+A rule that runs without error is not a rule that is right. For each dropped filing, ask how many of its securities survive in the filings you kept for the same manager and quarter. A superseded filing should be mostly covered.
+
+```{r}
+#| label: audit-function
+
+audit_dropped <- function(resolution, filings, holdings) {
+  x <- holdings |>
+    inner_join(resolution |> select(accession_number, keep), by = "accession_number") |>
+    distinct(CIK, rdate, accession_number, keep, CUSIP)
+  kept <- x |> filter(keep) |> distinct(CIK, rdate, CUSIP) |> mutate(covered = TRUE)
+  x |>
+    filter(!keep) |>
+    left_join(kept, by = c("CIK", "rdate", "CUSIP")) |>
+    summarise(securities = n(), coverage = mean(!is.na(covered)), .by = accession_number) |>
+    left_join(filings |> select(accession_number, mgr_name, rdate), by = "accession_number") |>
+    arrange(coverage)
+}
+```
+
+```{r}
+#| label: tbl-audit
+#| tbl-cap: "Coverage of dropped filings by the filings that replaced them"
+
+audit_dropped(first_pass, filings, holdings) |>
+  mutate(coverage = scales::percent(coverage, accuracy = 1)) |>
+  select(mgr_name, rdate, accession_number, securities, coverage) |>
+  kable(col.names = c("Manager", "Report date", "Dropped filing", "Securities", "Covered"))
+```
+
+Dropped filings with no coverage are holdings that vanished. Now read what the filer wrote.
+
+```{r}
+#| label: tbl-notes
+#| tbl-cap: "Free-text notes on very small restatements"
+
+filings |>
+  inner_join(entry_n, by = "accession_number") |>
+  filter(amendment_type == "RESTATEMENT", entries <= 5) |>
+  select(mgr_name, rdate, accession_number, entries, additional_info) |>
+  kable(col.names = c("Manager", "Report date", "Accession", "Entries", "Additional information"))
+```
+
+Both are **partial restatements**:
+
+- Alyeska's amendment 4 restates *only amendment 1*. It should not remove amendments 2 and 3.
+- UBS O'Connor's note refers to restating an earlier amendment that concerned one omitted issuer. The original portfolio for that quarter is not in this file, so we cannot rebuild it. We keep the filing and mark the quarter as incomplete.
+
+### 6.3 A documented override
+
+Fix such cases in an explicit list in the code, with the reason. Never edit the raw files.
+
+```{r}
+#| label: resolve-final
+
+overrides <- tribble(
+  ~accession_number,       ~action,      ~reason,
+  "0001164691-13-000063",  "force_new",  "Note: restates only amendment 1",
+  "0001132716-13-000045",  "incomplete", "Partial restatement; original not in this file"
+)
+
+resolution <- resolve_amendments(
+  filings, holdings,
+  force_new = overrides$accession_number[overrides$action == "force_new"]
+)
+
+filings <- filings |>
+  left_join(resolution, by = "accession_number") |>
+  mutate(keep = replace_na(keep, FALSE),   # notices carry no holdings
+         incomplete = accession_number %in% overrides$accession_number[overrides$action == "incomplete"])
+
+clean <- holdings |> semi_join(filter(filings, keep), by = "accession_number")
+
+tibble(Step = c("All holdings filings", "Kept after amendments"),
+       Filings = c(nrow(resolution), sum(filings$keep)),
+       Entries = fmt_n(c(nrow(holdings), nrow(clean)))) |>
+  kable()
+```
+
+```{r}
+#| label: tbl-effect
+#| tbl-cap: "What the amendment rule changes for Alyeska, 30 September 2012"
+
+holdings |>
+  filter(CIK == filings$CIK[filings$accession_number == "0001164691-13-000063"],
+         rdate == ymd("2012-09-30")) |>
+  left_join(first_pass |> select(accession_number, mechanical = keep), by = "accession_number") |>
+  left_join(resolution |> select(accession_number, final = keep), by = "accession_number") |>
+  transmute(accession_number, cname, putcall = replace_na(putcall, ""),
+            value_mn = value_usd / 1e6, mechanical, final) |>
+  kable(col.names = c("Accession", "Issuer", "Put/Call", "Value ($mn)", "Mechanical rule keeps", "With override"))
+```
+
+::: callout-important
+## What the rule still cannot do
+
+- If the original sits in a zip you did not load, an amendment looks like the whole portfolio. In this file that is the normal case for old quarters.
+- A late amendment, filed years afterwards, changes an old quarter. Re-resolve the affected report dates each time you add a zip, and record the data vintage.
+- Two identical "new holdings" amendments would both be added. Check for it.
+- Only text reading catches a partial restatement when the original is missing.
+:::
+
+------------------------------------------------------------------------
+
+## 7. Reconcile with the Summary Page
+
+Each holdings report declares how many entries it has and what they sum to. Compare.
+
+```{r}
+#| label: reconcile
+
+recon <- clean |>
+  summarise(entries = n(), distinct_entries = n_distinct(pick(all_of(row_key), value_raw, cname, title_class,
+                                                              voting_auth_sole, voting_auth_shared, voting_auth_none)),
+            value = sum(value_usd), .by = accession_number) |>
+  left_join(filings |> select(accession_number, mgr_name, rdate, table_entry_total, table_value_total),
+            by = "accession_number") |>
+  mutate(entry_gap = entries - table_entry_total,
+         value_ratio = value / table_value_total,
+         fails = entry_gap != 0 | abs(value_ratio - 1) > 0.001)
+```
+
+```{r}
+#| label: tbl-recon
+#| tbl-cap: "Filings whose holdings do not match their own summary page (value tolerance 0.1%)"
+
+recon |>
+  filter(fails) |>
+  arrange(desc(abs(value_ratio - 1))) |>
+  transmute(mgr_name, accession_number, entries, table_entry_total, distinct_entries,
+            value_ratio = round(value_ratio, 3)) |>
+  kable(col.names = c("Manager", "Accession", "Entries in table", "Declared", "Distinct entries",
+                      "Table value / declared"))
+```
+
+**Destination Wealth Management** is the clean case: the table has exactly twice the declared entries and value, and exactly half the entries are distinct. The table was duplicated.
+
+It is tempting to run `distinct()` on everything. Look first.
+
+```{r}
+#| label: tbl-dups
+#| tbl-cap: "Filings containing repeated identical lines"
+
+recon |>
+  filter(entries > distinct_entries) |>
+  transmute(mgr_name, repeated = entries - distinct_entries,
+            summary_page = if_else(fails, "does not match", "matches")) |>
+  arrange(desc(repeated)) |>
+  kable(col.names = c("Manager", "Repeated lines", "Summary page"))
+```
+
+In most of these filings the repeated lines are counted in the filer's own totals. Removing them would break the reconciliation. We de-duplicate **only** filings in which removing repeats restores both declared totals.
+
+```{r}
+#| label: dedupe
+
+doubled <- recon |>
+  filter(fails, entries == 2 * table_entry_total, distinct_entries == table_entry_total,
+         abs(value_ratio - 2) < 0.002) |>
+  pull(accession_number)
+
+clean <- bind_rows(
+  clean |> filter(!accession_number %in% doubled),
+  clean |> filter(accession_number %in% doubled) |>
+    distinct(pick(-line_id), .keep_all = TRUE)
+)
+length(doubled)
+```
+
+------------------------------------------------------------------------
+
+## 8. CUSIPs
+
+### 8.1 The check digit
+
+The ninth character is computed from the first eight. Convert each character to a number (digits as they are, A = 10, ..., Z = 35, then `*`, `@`, `#`), double every second one, add up the digits of the results, and take the amount needed to reach the next multiple of ten.
+
+```{r}
+#| label: check-digit
+
+cusip_check_digit <- function(x) {
+  chars <- c(as.character(0:9), LETTERS, "*", "@", "#")
+  vapply(strsplit(str_sub(str_to_upper(x), 1, 8), ""), \(s) {
+    v <- match(s, chars) - 1L
+    if (length(v) != 8 || anyNA(v)) return(NA_integer_)
+    v <- v * rep(c(1L, 2L), 4)
+    as.integer((10L - sum(v %/% 10L + v %% 10L) %% 10L) %% 10L)
+  }, integer(1))
+}
+
+cusip_valid <- function(x) {
+  coalesce(nchar(x) == 9 & as.character(cusip_check_digit(x)) == str_sub(x, 9, 9), FALSE)
+}
+
+# Apple, Microsoft, and a deliberately wrong last digit
+cusip_valid(c("037833100", "594918104", "037833101"))
+```
+
+### 8.2 Repair only with evidence
+
+A short CUSIP may have lost a leading zero, typically in a spreadsheet, or may lack the check digit. We repair it only if the candidate passes the check **and** some filer in the data reports that exact nine-character CUSIP.
+
+```{r}
+#| label: repair
+
+cusip_map <- clean |> distinct(CUSIP) |> mutate(valid = cusip_valid(CUSIP))
+observed  <- cusip_map$CUSIP[cusip_map$valid]
+
+cusip_map <- cusip_map |>
+  mutate(
+    cand_zero  = if_else(nchar(CUSIP) < 9, str_pad(CUSIP, 9, "left", "0"), NA_character_),
+    cand_check = if_else(nchar(CUSIP) == 8,
+                         paste0(CUSIP, cusip_check_digit(CUSIP)), NA_character_),
+    ok_zero    = !is.na(cand_zero)  & cand_zero  %in% observed,
+    ok_check   = !is.na(cand_check) & cand_check %in% observed,
+    cusip_status = case_when(
+      valid                 ~ "valid",
+      ok_zero & !ok_check   ~ "repaired: leading zero",
+      ok_check & !ok_zero   ~ "repaired: check digit",
+      .default              = "unresolved"
+    ),
+    cusip9 = case_when(
+      valid                                  ~ CUSIP,
+      cusip_status == "repaired: leading zero" ~ cand_zero,
+      cusip_status == "repaired: check digit"  ~ cand_check
+    )
+  )
+
+clean <- clean |>
+  left_join(cusip_map |> select(CUSIP, cusip_status, cusip9), by = "CUSIP") |>
+  mutate(cusip8 = str_sub(cusip9, 1, 8))
+```
+
+```{r}
+#| label: tbl-cusip
+#| tbl-cap: "CUSIP quality after amendments"
+
+clean |>
+  summarise(entries = n(), filings = n_distinct(accession_number),
+            value_share = sum(value_usd), .by = cusip_status) |>
+  mutate(value_share = scales::percent(value_share / sum(value_share), accuracy = 0.01),
+         entries = fmt_n(entries)) |>
+  kable(col.names = c("Status", "Entries", "Filings", "Share of value (as filed)"), align = "lrrr")
+```
+
+```{r}
+#| label: tbl-unresolved
+#| tbl-cap: "Examples of unresolved identifiers"
+
+clean |>
+  filter(cusip_status == "unresolved") |>
+  count(CUSIP, cname, putcall, sort = TRUE) |>
+  mutate(putcall = replace_na(putcall, "")) |>
+  slice_head(n = 15) |>
+  kable(col.names = c("As filed", "Issuer name", "Put/Call", "Entries"))
+```
+
+Look at what is left. Some seven-character strings look like SEDOLs, a different identifier system, typed into the CUSIP field. Some nine-character strings with a failed check digit sit on option entries and appear to be filer-constructed codes. Neither should be forced into a CUSIP.
+
+::: callout-note
+## Linking to CRSP
+
+On WRDS, match `cusip8` to the historical CUSIP in the CRSP names history (`ncusip`, valid between `namedt` and `nameenddt`) to obtain `permno`. Match on the date range, not only on the identifier, because CUSIPs change. Column names differ between CRSP's legacy and current formats, so check them against the table you query.
+
+``` r
+# not run: requires CRSP; `stocknames` has permno, ncusip, namedt, nameenddt
+linked <- clean |>
+  left_join(stocknames,
+            by = join_by(cusip8 == ncusip, between(rdate, namedt, nameenddt)))
+```
+:::
+
+The check digit catches typing errors. It cannot catch a *valid* CUSIP attached to the wrong security. Only a security master with dates can.
+
+------------------------------------------------------------------------
+
+## 9. Values and Shares
+
+### 9.1 Implied prices
+
+For share positions, value divided by shares is a price. Everyone holding the same security on the same date should imply roughly the same one. We compare each position with the median across **managers**, requiring at least three of them.
+
+```{r}
+#| label: price-screen
+
+positions <- clean |>
+  filter(amount_type == "SH", is.na(putcall), amount > 0, value_usd > 0, !is.na(cusip8)) |>
+  mutate(price = value_usd / amount)
+
+ref_price <- positions |>
+  summarise(price = median(price), .by = c(rdate, cusip8, CIK)) |>
+  summarise(med_price = median(price), n_mgr = n(), .by = c(rdate, cusip8)) |>
+  filter(n_mgr >= 3)
+
+positions <- positions |>
+  left_join(ref_price, by = c("rdate", "cusip8")) |>
+  mutate(ratio = price / med_price)
+
+filing_screen <- positions |>
+  filter(!is.na(ratio)) |>
+  summarise(compared = n(), med_ratio = median(ratio),
+            share_off = mean(ratio > 3 | ratio < 1/3), .by = c(accession_number, mgr_name, rdate))
+
+mean(!is.na(positions$ratio))   # share of positions that can be checked
+```
+
+```{r}
+#| label: tbl-screen
+#| tbl-cap: "Filings whose implied prices are systematically off"
+
+filing_screen |>
+  filter(med_ratio > 3 | med_ratio < 1/3 | share_off > 0.2) |>
+  arrange(desc(med_ratio)) |>
+  mutate(med_ratio = round(med_ratio, 2), share_off = scales::percent(share_off, accuracy = 1)) |>
+  kable(col.names = c("Accession", "Manager", "Report date", "Positions compared",
+                      "Median price ratio", "Positions off by 3x"))
+```
+
+```{r}
+#| label: scatter-data
+
+set.seed(13)
+scatter <- positions |>
+  filter(!is.na(ratio)) |>
+  mutate(group = if_else(accession_number %in% filing_screen$accession_number[filing_screen$med_ratio > 3],
+                         "flagged filing", "other filings")) |>
+  group_by(group) |>
+  group_modify(\(d, k) slice_sample(d, n = min(nrow(d), 2000))) |>
+  ungroup() |>
+  transmute(group, x = round(log10(med_price), 3), y = round(log10(price), 3), mgr_name, cname)
+```
+
+```{r}
+#| label: fig-price
+#| fig-cap: "Implied price against the cross-manager median, before any unit fix (log10 scale; random subsample)"
+
+hchart(scatter, "scatter", hcaes(x = x, y = y, group = group)) |>
+  hc_chart(zoomType = "xy") |>
+  hc_title(text = "A unit error is a parallel line three units above the diagonal") |>
+  hc_xAxis(title = list(text = "log10 median implied price")) |>
+  hc_yAxis(title = list(text = "log10 implied price in this filing")) |>
+  hc_plotOptions(scatter = list(marker = list(radius = 2))) |>
+  hc_tooltip(useHTML = TRUE,
+             pointFormat = "{point.mgr_name}<br>{point.cname}<br>x = {point.x}, y = {point.y}")
+```
+
+### 9.2 Unit errors
+
+A median ratio near 1,000 across a whole filing is the signature of a manager who reported dollars when the form asked for thousands. The fix applies to every line of that filing.
+
+```{r}
+#| label: unit-fix
+
+unit_error <- filing_screen |>
+  filter(compared >= 2, between(med_ratio, 500, 2000)) |>
+  pull(accession_number)
+
+clean <- clean |>
+  mutate(unit_fixed = accession_number %in% unit_error,
+         value_usd  = if_else(unit_fixed, value_usd / 1000, value_usd))
+
+positions <- positions |>
+  mutate(value_usd = if_else(accession_number %in% unit_error, value_usd / 1000, value_usd),
+         price     = value_usd / amount,
+         ratio     = price / med_price,
+         price_flag = case_when(is.na(ratio)             ~ "not checked",
+                                ratio > 3 | ratio < 1/3  ~ "outlier",
+                                .default                 = "consistent"))
+
+filings |>
+  filter(accession_number %in% unit_error) |>
+  select(mgr_name, rdate, accession_number, submission_type, amendment_type) |>
+  kable()
+```
+
+Some of the filings on this list are themselves restatements. A later filing is not automatically a better one.
+
+### 9.3 Is it the value or the shares?
+
+A bad implied price says that value **or** shares is wrong. It does not say which.
+
+```{r}
+#| label: tbl-fundsmith
+#| tbl-cap: "Fundsmith, 31 March 2013: original and restatement"
+
+fs <- c(original = "0001387131-13-002055", restatement = "0001387131-13-002344")
+
+holdings |>
+  filter(accession_number %in% fs) |>
+  mutate(version = names(fs)[match(accession_number, fs)]) |>
+  summarise(value_mn = sum(value_usd) / 1e6, shares = sum(amount), .by = c(CUSIP, cname, version)) |>
+  pivot_wider(names_from = version, values_from = c(value_mn, shares)) |>
+  slice_head(n = 8) |>
+  mutate(price_original = value_mn_original * 1e6 / shares_original,
+         price_restated = value_mn_restatement * 1e6 / shares_restatement) |>
+  select(cname, value_mn_original, value_mn_restatement, shares_original, shares_restatement,
+         price_original, price_restated) |>
+  kable(digits = 1, format.args = list(big.mark = ","),
+        col.names = c("Issuer", "Value, orig.", "Value, rest.", "Shares, orig.", "Shares, rest.",
+                      "Price, orig.", "Price, rest."))
+```
+
+The values agree; the original **share counts** were wrong. A common shortcut, replacing a suspicious value with shares × median price, would have turned correct values into badly wrong ones here. Before overwriting anything, ask what independent evidence identifies the bad field: an amendment, the same manager's adjacent quarters, or CRSP prices and shares outstanding.
+
+We therefore **flag** the remaining outliers and keep both fields.
+
+```{r}
+#| label: outlier-left
+
+positions |>
+  count(price_flag) |>
+  mutate(n = fmt_n(n)) |>
+  kable(col.names = c("Price check", "Positions"), align = "lr")
+```
+
+With CRSP you can do better: compare value / shares with `abs(prc)` on the report date, and flag any position whose shares exceed `shrout * 1000`.
+
+------------------------------------------------------------------------
+
+## 10. From Entries to Positions
+
+### 10.1 Investment discretion and included managers
+
+`discretion` is `SOLE`, `DFND` (shared-defined) or `OTR` (shared-other). The `other_manager` field of a holdings line points to the numbered list in `OTHERMANAGER2`. Filers do not type it consistently.
+
+```{r}
+#| label: tbl-om-format
+#| tbl-cap: "How filers fill the other-manager field of holdings lines"
+
+parse_om <- function(x) map(str_extract_all(coalesce(x, ""), "[0-9]+"),
+                            \(v) setdiff(as.integer(v), 0L))
+
+om_n <- lengths(parse_om(clean$other_manager))
+
+clean |>
+  mutate(form = case_when(
+    is.na(other_manager)                    ~ "blank",
+    om_n == 1                               ~ "one manager number",
+    om_n > 1                                ~ "several numbers",
+    str_detect(other_manager, "^0+$")       ~ "zero",
+    .default                                = "text such as N/A, NONE, --")) |>
+  count(form, sort = TRUE) |>
+  mutate(n = fmt_n(n)) |>
+  kable(col.names = c("Field content", "Entries"), align = "lr")
+```
+
+When a line lists several managers, **do not** join it to each of them and sum: the position would be counted several times. Either leave it with the filing manager or allocate it by a stated rule.
+
+```{r}
+#| label: tbl-hsbc-om
+#| tbl-cap: "HSBC Holdings, 31 March 2013: value by included manager"
+
+hsbc_acc <- "0001085146-13-001007"
+
+om2 <- raw$OTHERMANAGER2 |>
+  transmute(accession_number = ACCESSION_NUMBER, seq = as.integer(SEQUENCENUMBER), included = NAME)
+
+hsbc <- clean |> filter(accession_number == hsbc_acc)
+
+hsbc |>
+  mutate(seq = map_int(parse_om(other_manager), \(v) if (length(v) == 1) v else NA_integer_)) |>
+  left_join(om2, by = c("accession_number", "seq")) |>
+  summarise(entries = n(), value_bn = sum(value_usd) / 1e9, .by = included) |>
+  arrange(desc(value_bn)) |>
+  mutate(included = replace_na(included, "(no single included manager)"),
+         value_bn = round(value_bn, 2)) |>
+  kable(col.names = c("Included manager", "Entries", "Value ($bn)"))
+```
+
+### 10.2 One row per manager, security, and quarter
+
+For ownership measures we keep share positions that are not options, and add up the lines.
+
+```{r}
+#| label: aggregate
+
+stock <- positions |>
+  summarise(
+    mgr_name = first(mgr_name),
+    cname    = first(cname),
+    shares   = sum(amount),
+    value_usd = sum(value_usd),
+    vote_sole   = sum(voting_auth_sole),
+    vote_shared = sum(voting_auth_shared),
+    vote_none   = sum(voting_auth_none),
+    n_outlier   = sum(price_flag == "outlier"),
+    .by = c(CIK, rdate, cusip8)
+  )
+
+stopifnot(nrow(stock) == nrow(distinct(stock, CIK, rdate, cusip8)))
+nrow(stock)
+```
+
+::: callout-warning
+## Filters are research designs
+
+Dropping options and principal amounts is right for share ownership. It is wrong for a study of option use or of bond holdings. `vote_none` is not "no governance role", and sole voting authority is what the filer *reports*, which need not describe who decides the vote inside a firm.
+:::
+
+### 10.3 Save
+
+```{r}
+#| label: save
+
+if (save_parquet) {
+  dir.create("processed", showWarnings = FALSE)
+  arrow::write_parquet(filings, "processed/filings_2013q2.parquet")
+  arrow::write_parquet(clean,   "processed/holdings_2013q2.parquet")
+  arrow::write_parquet(stock,   "processed/stock_positions_2013q2.parquet")
+}
+```
+
+------------------------------------------------------------------------
+
+## 11. Parent-Level Linking
+
+A firm may file through one entity while its affiliates file **notices** (13F-NT) saying that their holdings appear elsewhere. Treating each CIK as an institution then splits some firms and gives others empty portfolios.
+
+The link runs through the notice's list of other managers (`OTHERMANAGER`) and the **13F file number** (`028-xxxxx`) of the manager who reports.
+
+```{r}
+#| label: parent-links
+
+reporting <- filings |>
+  filter(keep, !is.na(form13f_file_number)) |>
+  distinct(rdate, parent_file_no = form13f_file_number, parent_CIK = CIK, parent_name = mgr_name)
+
+nt_links <- filings |>
+  filter(str_detect(submission_type, "13F-NT")) |>
+  select(accession_number, rdate, child_CIK = CIK, child_name = mgr_name,
+         child_file_no = form13f_file_number) |>
+  inner_join(raw$OTHERMANAGER |>
+               transmute(accession_number = ACCESSION_NUMBER,
+                         parent_file_no = FORM13FFILENUMBER,
+                         parent_name_on_notice = NAME),
+             by = "accession_number", relationship = "one-to-many") |>
+  left_join(reporting, by = c("rdate", "parent_file_no"))
+
+mean(!is.na(nt_links$parent_CIK))   # share of links resolved within this file
+```
+
+```{r}
+#| label: tbl-hsbc-links
+#| tbl-cap: "HSBC affiliates that file notices, linked to the reporting parent"
+
+nt_links |>
+  filter(str_detect(str_to_upper(child_name), "HSBC")) |>
+  arrange(child_name) |>
+  select(child_name, child_CIK, child_file_no, parent_file_no, parent_name, parent_CIK) |>
+  kable(col.names = c("Notice filer", "CIK", "File no.", "Points to", "Resolved parent", "Parent CIK"))
+```
+
+Match on identifiers, not names: the same parent is typed in different ways across notices, and the CIK field of `OTHERMANAGER` is often empty. Note also that the numbered list in HSBC's own holdings report gives names without identifiers.
+
+::: callout-important
+## Do not chain links blindly
+
+It is tempting to follow every link until the groups stop growing. But "included manager" relations also arise from **sub-advisory** arrangements between unrelated firms. One such edge merges two families, and a closure then spreads the error. Seed each family by hand, expand through identifiers, and read the resulting member list every time. How institutions are consolidated also defines the treatment variable in studies of large institutions such as @bendavid2021, and in measures of common ownership such as those of @backus2021, who assemble their own holdings data from 13F filings for 2000 to 2017.
+:::
+
+------------------------------------------------------------------------
+
+## 12. Scaling Up to Many Zips
+
+The functions above work on one zip. For a panel, process each zip into a **stage 1** file, then resolve amendments by report date across *all* zips. The code below is a template and is not run here.
+
+```{r}
+#| label: scale
+#| eval: false
+
+zips <- list.files("raw", pattern = "_form13f\\.zip$", recursive = TRUE, full.names = TRUE)
+dir.create("processed/stage1/filings",  recursive = TRUE, showWarnings = FALSE)
+dir.create("processed/stage1/holdings", recursive = TRUE, showWarnings = FALSE)
+
+walk(zips, \(z) {
+  src  <- tools::file_path_sans_ext(basename(z))
+  f_out <- file.path("processed/stage1/filings",  paste0(src, ".parquet"))
+  h_out <- file.path("processed/stage1/holdings", paste0(src, ".parquet"))
+  if (file.exists(f_out) && file.exists(h_out)) return(invisible())
+  raw <- set_names(c("SUBMISSION", "COVERPAGE", "SUMMARYPAGE", "INFOTABLE")) |>
+    map(\(t) read_13f(t, z))
+  f <- build_filings(raw)
+  arrow::write_parquet(f, f_out)
+  arrow::write_parquet(build_holdings(raw, f), h_out)
+})
+
+all_filings  <- arrow::open_dataset("processed/stage1/filings")  |> collect()
+all_holdings <- arrow::open_dataset("processed/stage1/holdings")
+
+dir.create("processed/by_rdate", showWarnings = FALSE)
+report_dates <- all_filings |> filter(rdate >= ymd("2013-06-30")) |> distinct(rdate) |> pull()
+
+walk(sort(report_dates), \(d) {
+  f <- all_filings |> filter(rdate == d)
+  h <- all_holdings |> filter(rdate == d) |> collect()
+  res <- resolve_amendments(f, h, force_new = overrides$accession_number[overrides$action == "force_new"])
+  h |>
+    semi_join(filter(res, keep), by = "accession_number") |>
+    arrow::write_parquet(file.path("processed/by_rdate", paste0("holdings_", d, ".parquet")))
+})
+```
+
+Reconciliation, de-duplication, CUSIP repair, and the price screen then run on each `by_rdate` file. Rebuild the output for **every** report date touched by a new zip, including dates for which the new zip contains only notices or amendments.
+
+------------------------------------------------------------------------
+
+## 13. Interactive Exploration with highcharter
+
+These charts use the report date 31 March 2013. Remember §4.1: this is a set of late or early-XML filers, not the 13F universe.
+
+```{r}
+#| label: chart-data
+
+focus <- ymd("2013-03-31")
+
+q <- stock |> filter(rdate == focus, n_outlier == 0)
+
+mgr <- q |>
+  summarise(value_bn = sum(value_usd) / 1e9, n_stocks = n(), .by = c(CIK, mgr_name)) |>
+  arrange(desc(value_bn))
+
+top_mgr <- mgr |> slice_head(n = 10)
+
+sec_names <- q |> count(cusip8, cname) |> slice_max(n, n = 1, with_ties = FALSE, by = cusip8) |>
+  select(cusip8, issuer = cname)
+```
+
+### 13.1 Size and breadth
+
+```{r}
+#| label: fig-size
+#| fig-cap: "Portfolio value and number of securities, one point per manager"
+
+hchart(mgr |> mutate(x = n_stocks, y = signif(value_bn, 4)), "scatter", hcaes(x = x, y = y)) |>
+  hc_chart(zoomType = "xy") |>
+  hc_title(text = "Managers differ by orders of magnitude") |>
+  hc_xAxis(type = "logarithmic", title = list(text = "Securities held (log)")) |>
+  hc_yAxis(type = "logarithmic", title = list(text = "13F share value, $bn (log)")) |>
+  hc_tooltip(pointFormat = "<b>{point.mgr_name}</b><br>{point.x} securities<br>${point.y}bn")
+```
+
+### 13.2 Largest managers as a treemap
+
+```{r}
+#| label: fig-treemap
+#| fig-cap: "The twenty largest portfolios in this file"
+
+highchart() |>
+  hc_add_series(
+    data = list_parse(mgr |> slice_head(n = 20) |>
+                        transmute(name = mgr_name, value = round(value_bn, 2))),
+    type = "treemap", layoutAlgorithm = "squarified", name = "$bn",
+    colorByPoint = TRUE
+  ) |>
+  hc_title(text = "Reported share value, $bn")
+```
+
+### 13.3 Largest holdings, split by manager
+
+```{r}
+#| label: top-data
+
+big5 <- mgr |> slice_head(n = 5) |> pull(mgr_name)
+
+top_sec <- q |> summarise(total = sum(value_usd), .by = cusip8) |> slice_max(total, n = 15) |>
+  left_join(sec_names, by = "cusip8") |>
+  mutate(issuer = if_else(issuer %in% issuer[duplicated(issuer)], paste(issuer, cusip8), issuer))
+
+top_split <- q |>
+  semi_join(top_sec, by = "cusip8") |>
+  mutate(holder = if_else(mgr_name %in% big5, mgr_name, "All others")) |>
+  summarise(value_bn = round(sum(value_usd) / 1e9, 3), .by = c(cusip8, holder)) |>
+  complete(cusip8, holder, fill = list(value_bn = 0)) |>
+  left_join(top_sec, by = "cusip8") |>
+  arrange(desc(total))
+```
+
+```{r}
+#| label: fig-top
+#| fig-cap: "Fifteen largest securities by reported value"
+
+hchart(top_split, "bar", hcaes(x = issuer, y = value_bn, group = holder)) |>
+  hc_plotOptions(series = list(stacking = "normal")) |>
+  hc_title(text = "Who holds the largest positions?") |>
+  hc_xAxis(title = list(text = NULL)) |>
+  hc_yAxis(title = list(text = "$bn"), reversedStacks = FALSE) |>
+  hc_tooltip(shared = TRUE) |>
+  hc_chart(height = 560)
+```
+
+### 13.4 Voting authority
+
+```{r}
+#| label: vote-data
+
+vote <- q |>
+  semi_join(top_mgr, by = "CIK") |>
+  summarise(Sole = sum(vote_sole), Shared = sum(vote_shared), None = sum(vote_none), .by = mgr_name) |>
+  pivot_longer(c(Sole, Shared, None), names_to = "authority", values_to = "shares")
+```
+
+```{r}
+#| label: fig-vote
+#| fig-cap: "Reported voting authority over shares, ten largest managers"
+
+hchart(vote, "bar", hcaes(x = mgr_name, y = shares, group = authority)) |>
+  hc_plotOptions(series = list(stacking = "percent")) |>
+  hc_title(text = "Voting authority differs sharply across managers") |>
+  hc_xAxis(title = list(text = NULL)) |>
+  hc_yAxis(title = list(text = "% of shares")) |>
+  hc_tooltip(pointFormat = "{series.name}: <b>{point.percentage:.1f}%</b><br>", shared = TRUE) |>
+  hc_chart(height = 480)
+```
+
+### 13.5 Portfolio overlap: a first step towards common ownership
+
+For managers $i$ and $j$ with portfolio weights $w$, define the overlap
+
+$$
+O_{ij} = \sum_{s} \min(w_{is}, w_{js}) \in [0, 1].
+\tag{1}
+$$
+
+It is 0 for disjoint portfolios and 1 for identical ones.
+
+```{r}
+#| label: overlap-data
+
+w <- q |>
+  semi_join(top_mgr, by = "CIK") |>
+  mutate(w = value_usd / sum(value_usd), .by = CIK) |>
+  select(mgr_name, cusip8, w)
+
+overlap <- expand_grid(mgr_i = top_mgr$mgr_name, mgr_j = top_mgr$mgr_name) |>
+  mutate(overlap = map2_dbl(mgr_i, mgr_j, \(i, j) {
+    m <- inner_join(filter(w, mgr_name == i), filter(w, mgr_name == j), by = "cusip8")
+    round(sum(pmin(m$w.x, m$w.y)), 3)
+  }))
+
+stopifnot(all(abs(overlap$overlap[overlap$mgr_i == overlap$mgr_j] - 1) < 0.01))
+```
+
+```{r}
+#| label: fig-overlap
+#| fig-cap: "Pairwise portfolio overlap among the ten largest managers"
+
+hchart(overlap |> mutate(mgr_i = str_trunc(mgr_i, 28), mgr_j = str_trunc(mgr_j, 28)),
+       "heatmap", hcaes(x = mgr_i, y = mgr_j, value = overlap)) |>
+  hc_colorAxis(min = 0, max = 1, minColor = "#FFFFFF", maxColor = "#0057A8") |>
+  hc_title(text = "Portfolio overlap") |>
+  hc_xAxis(title = list(text = NULL)) |>
+  hc_yAxis(title = list(text = NULL)) |>
+  hc_tooltip(pointFormat = "{point.mgr_i}<br>{point.mgr_j}<br>Overlap: <b>{point.value}</b>") |>
+  hc_chart(height = 560)
+```
+
+Overlap is descriptive. It is **not** a measure of common ownership incentives, which depend on the stakes held in competing firms and on assumptions about control.
+
+### 13.6 A searchable table
+
+```{r}
+#| label: explorer
+
+q |>
+  semi_join(top_mgr, by = "CIK") |>
+  slice_max(value_usd, n = 40, by = CIK) |>
+  left_join(sec_names, by = "cusip8") |>
+  transmute(Manager = mgr_name, Issuer = issuer, CUSIP8 = cusip8, Shares = shares,
+            `Value ($mn)` = round(value_usd / 1e6, 1)) |>
+  datatable(filter = "top", rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE)) |>
+  formatRound("Shares", 0)
+```
+
+### 13.7 From charts to a dashboard
+
+With several years of report dates, the same chart objects become a Quarto dashboard. The layout is declared with headings:
+
+```` markdown
+---
+title: "13F Institutional Ownership"
+format: dashboard
+---
+
+## Row
+
+```{{r}}
+#| title: "Total reported value"
+# a highcharter line chart over report dates
+```
+
+```{{r}}
+#| title: "Number of filing managers"
+# a second chart in the same row
+```
+
+## Row
+
+```{{r}}
+#| title: "Explorer"
+# a DT table
+```
+````
+
+Build the summary tables in a separate script, save them as parquet, and let the dashboard only read and plot. Time series of totals are extremely sensitive to a single unit error, so run the screens of §9 **before** aggregating.
+
+------------------------------------------------------------------------
+
+## 14. A Checklist for Your Methods Section
+
+1.  Which zip files, downloaded when? Which report dates?
+2.  All identifiers read as text; quoting disabled.
+3.  Value units converted according to the filing date.
+4.  Amendment rule, refiling threshold, and every manual override listed.
+5.  Reconciliation with the summary page: how many filings fail, and what was done.
+6.  CUSIP validation and repair rule; share of value lost to unresolved identifiers.
+7.  Price screen: reference price, thresholds, which field was changed and on what evidence.
+8.  Instrument filter (`SH`, options, principal amounts).
+9.  Unit of observation: filing manager or parent, with the linking rule.
+10. Confidential treatment: included at report date or at filing date?
+11. Robustness: do the main results change without the repairs?
+
+## Key Takeaways
+
+- A bulk file is a **filing-date** slice. A research panel is a **report-date** object that has to be rebuilt as new filings arrive.
+- Amendment flags are informative but not sufficient. Audit what a rule removes.
+- The summary page is a free check on the holdings table.
+- An implied price identifies an inconsistency, not the wrong field.
+- Every repair is an assumption. Keep the raw value and a flag.
+
+## Exercises
+
+1.  Change the refiling threshold to 0.5 and to 1.0. Which filings, if any, change status? Why can the answer from this single file be misleading?
+2.  VTL's original and restatement have the same shares. Match their lines and describe the distribution of the value ratio. What would the price screen have concluded if the restatement did not exist?
+3.  Download the 2013 Q3 file. Which of the 31 March 2013 portfolios in this lab are changed by it?
+4.  Apply `audit_dropped()` to the combined data. Classify the dropped filings with coverage below 50%.
+5.  Replace the 3x price threshold with a rule based on CRSP prices. How many flags change?
+6.  Build parent-level holdings for one family. List every member CIK and the identifier that linked it.
+
+## Discussion Questions
+
+1.  You regress a firm outcome on total institutional ownership. Which of the problems in this lab produce classical measurement error, and which are likely to be correlated with firm characteristics?
+2.  Positions below the reporting threshold are missing. For which firms and managers does this matter most when you count the number of institutional owners?
+3.  A study finds that ownership by one family jumps in a single quarter. What do you check before believing it?
+4.  Short positions are not reported. What does this imply for the interpretation of "ownership" by managers that run long-short books?
+
+## References
+
+::: {#refs}
+:::
